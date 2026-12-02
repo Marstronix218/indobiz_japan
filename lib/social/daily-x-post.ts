@@ -13,6 +13,7 @@ import { XApiError, postTweet, readXCredentialsFromEnv } from "./x-client"
 import {
   hasPostForSlot,
   listPostedArticleIds,
+  listRecentPostedCategories,
   markFailed,
   markPosted,
   recordUnknownOutcome,
@@ -32,14 +33,28 @@ export type DailyXPostResult =
   | { status: "dry_run"; slot: PostSlot; articleId: string; text: string }
   | { status: "skipped"; reason: string }
 
-/** ホームのヒーロー枠と同じ順位付け(人気スコア→新しさ)で1位を選ぶ。 */
+/** カテゴリの偏りを見る対象にする、直近の投稿件数。 */
+const BALANCE_LOOKBACK_POSTS = 15
+
+/**
+ * 投稿する1件を選ぶ。直近の投稿で出番が少ないカテゴリを優先し(経済ばかりになるのを防ぐ)、
+ * 同じ出番数のカテゴリ同士ではホームのヒーロー枠と同じ順位付け(人気スコア→新しさ)で決める。
+ * `recentCategories` が空なら従来どおり人気順のみ。
+ */
 export function pickTopArticle(
   articles: readonly NewsArticle[],
   excludeIds: ReadonlySet<string>,
   now: number = Date.now(),
+  recentCategories: readonly string[] = [],
 ): NewsArticle | null {
+  const recentCount = new Map<string, number>()
+  for (const category of recentCategories) {
+    recentCount.set(category, (recentCount.get(category) ?? 0) + 1)
+  }
   const candidates = articles.filter((a) => !excludeIds.has(a.id))
   candidates.sort((left, right) => {
+    const balance = (recentCount.get(left.category) ?? 0) - (recentCount.get(right.category) ?? 0)
+    if (balance !== 0) return balance
     const diff = computePopularityScore(right, now) - computePopularityScore(left, now)
     if (diff !== 0) return diff
     return (
@@ -97,7 +112,11 @@ export async function runDailyXPost(options: {
   const alreadyPosted = options.dryRun
     ? await listPostedArticleIds("x", articleIds).catch(() => new Set<string>())
     : await listPostedArticleIds("x", articleIds)
-  const top = pickTopArticle(articles, alreadyPosted, now.getTime())
+  // カテゴリ分散は付加機能。履歴が読めなくても投稿は止めず、従来の人気順に戻す。
+  const recentCategories = await listRecentPostedCategories("x", BALANCE_LOOKBACK_POSTS).catch(
+    () => [] as string[],
+  )
+  const top = pickTopArticle(articles, alreadyPosted, now.getTime(), recentCategories)
   if (!top) return { status: "skipped", reason: "all_recent_articles_already_posted" }
 
   const text = buildXPostText(top)

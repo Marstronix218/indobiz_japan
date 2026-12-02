@@ -45,6 +45,32 @@ export async function listPostedArticleIds(
 }
 
 /**
+ * 直近に投稿した記事のカテゴリ(新しい順、最大 `limit` 件)。カテゴリの偏りを避けるために使う。
+ * 記事が削除済み(cascadeで行ごと消える)ならそもそも現れない。
+ */
+export async function listRecentPostedCategories(
+  platform: SocialPlatform,
+  limit: number,
+): Promise<string[]> {
+  const { data, error } = await getServiceClient()
+    .from("social_posts")
+    .select("articles(category)")
+    .eq("platform", platform)
+    .neq("status", "failed")
+    .order("created_at", { ascending: false })
+    .limit(limit)
+  if (error) throw new Error(`social_posts category lookup failed: ${error.message}`)
+  const categories: string[] = []
+  for (const row of (data ?? []) as unknown as Array<{
+    articles: { category: string } | { category: string }[] | null
+  }>) {
+    const article = Array.isArray(row.articles) ? row.articles[0] : row.articles
+    if (article?.category) categories.push(article.category)
+  }
+  return categories
+}
+
+/**
  * 投稿前に「予約行」を入れる。部分ユニーク索引により、同じ日・同じ枠・同じ記事の
  * 予約は1件しか通らないので、スケジュールが二重に発火しても投稿は1回になる。
  * 競合で負けた場合は null を返す。

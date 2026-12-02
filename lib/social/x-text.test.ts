@@ -34,7 +34,7 @@ test("short post keeps every part", () => {
   })
   assert.equal(
     text,
-    `【経済】インド政府、半導体支援の第2弾\n\n後工程の支援が焦点。\n\n#インド #インドビジネス\n${URL}`,
+    `【経済】インド政府、半導体支援の第2弾\n\n後工程の支援が焦点。\n\n▼詳細はこちら\n${URL}\n\n#インド #インドビジネス`,
   )
 })
 
@@ -48,7 +48,7 @@ test("long lead is truncated but title, hashtags and URL survive", () => {
   assert.ok(xWeightedLength(text) <= X_MAX_WEIGHTED_LENGTH, `got ${xWeightedLength(text)}`)
   assert.ok(text.startsWith("【経済】インド準備銀行が"))
   assert.ok(text.includes("…"))
-  assert.ok(text.endsWith(URL))
+  assert.ok(text.includes(URL) && text.endsWith("#インドビジネス"))
   assert.ok(text.includes("#インドビジネス"))
 })
 
@@ -61,13 +61,13 @@ test("absurdly long title is truncated and the lead dropped", () => {
   })
   assert.ok(xWeightedLength(text) <= X_MAX_WEIGHTED_LENGTH)
   assert.ok(!text.includes("ポイント"))
-  assert.ok(text.endsWith(URL))
+  assert.ok(text.includes(URL) && text.endsWith("#インドビジネス"))
 })
 
 test("long title without a category label still fits", () => {
   const text = composeXPost({ title: "あ".repeat(200), url: URL })
   assert.ok(xWeightedLength(text) <= X_MAX_WEIGHTED_LENGTH, `got ${xWeightedLength(text)}`)
-  assert.ok(text.endsWith(URL))
+  assert.ok(text.includes(URL) && text.endsWith("#インドビジネス"))
 })
 
 test("jstDateKey rolls over at 15:00 UTC", () => {

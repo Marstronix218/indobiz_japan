@@ -87,13 +87,19 @@ export const DEFAULT_X_HASHTAGS = ["#インド", "#インドビジネス"] as co
  *
  *   ポイント
  *
- *   #インド #インドビジネス
+ *   ▼詳細はこちら
  *   https://...
+ *
+ *   #インド #インドビジネス
+ *
+ * URLをハッシュタグより前に置くのは意図的。URLが投稿の末尾にあると、Xはカード表示時に
+ * そのURLを本文から消し、リンクが画像の下のドメイン表示だけになって分かりにくい。
+ * 末尾をハッシュタグにすればURLが本文に残る。
  */
 export function composeXPost(input: XPostInput): string {
   const hashtags = (input.hashtags ?? DEFAULT_X_HASHTAGS).join(" ")
   const prefix = input.categoryLabel ? `【${input.categoryLabel}】` : ""
-  const tail = [hashtags, input.url].filter(Boolean).join("\n")
+  const tail = ["▼詳細はこちら\n" + input.url, hashtags].filter(Boolean).join("\n\n")
 
   const build = (title: string, lead: string) =>
     [`${prefix}${title}`, lead, tail].filter(Boolean).join("\n\n")
