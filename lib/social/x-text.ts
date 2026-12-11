@@ -66,63 +66,85 @@ export function truncateToWeight(text: string, maxWeight: number): string {
   return out.trimEnd() + ellipsis
 }
 
-export interface XPostInput {
+export interface XThreadInput {
   title: string
   /** 表示用カテゴリ名(例: "経済")。 */
   categoryLabel?: string
-  /** 本記事のポイントなど、見出しの次に添える一文。無ければ省略。 */
-  lead?: string
-  /** 記事の絶対URL。 */
+  /** 見出しの次に置く本文。日本企業への示唆、無ければ本記事のポイントなど。 */
+  body?: string
+  /** 本文の前に付ける見出し(例: "▶日本企業への示唆")。本文が無ければ出さない。 */
+  bodyHeading?: string
+  /** 記事の絶対URL。リプライ側にだけ載せる。 */
   url: string
+  /** リプライでURLの前に置く一文。 */
+  replyLabel?: string
   hashtags?: readonly string[]
 }
 
+export interface XThread {
+  /** 親ポスト。リンクを含めない(Xはリンク付きポストの表示を抑えるため)。 */
+  main: string
+  /** 親ポストへの自己リプライ。記事リンクを載せ、ここでカードが表示される。 */
+  reply: string
+}
+
 export const DEFAULT_X_HASHTAGS = ["#インド", "#インドビジネス"] as const
+export const X_INSIGHT_HEADING = "▶日本企業への示唆"
 
 /**
- * 投稿文を組み立てる。見出し・URL・ハッシュタグは必ず残し、
- * 文字数が足りないときは lead → 見出しの順に短くする。
+ * 親ポスト + 自己リプライの2連投を組み立てる。
  *
- *   【経済】見出し
+ *   親:   【経済】見出し          リプライ: ▼背景と日本企業への影響の詳細はこちら
+ *                                          https://...
+ *         ▶日本企業への示唆
+ *         示唆の本文                        ※全文無料で読めます
  *
- *   ポイント
+ *         #インド #インドビジネス
  *
- *   ▼詳細はこちら
- *   https://...
- *
- *   #インド #インドビジネス
- *
- * URLをハッシュタグより前に置くのは意図的。URLが投稿の末尾にあると、Xはカード表示時に
- * そのURLを本文から消し、リンクが画像の下のドメイン表示だけになって分かりにくい。
- * 末尾をハッシュタグにすればURLが本文に残る。
+ * 親ポストだけで「日本企業にとって何を意味するか」が読み切れるようにし、リンクはリプライに回す。
+ * リプライでURLを末尾に置かないのは、末尾URLはカード表示時に本文から消えて分かりにくいため。
  */
-export function composeXPost(input: XPostInput): string {
+export function composeXThread(input: XThreadInput): XThread {
   const hashtags = (input.hashtags ?? DEFAULT_X_HASHTAGS).join(" ")
   const prefix = input.categoryLabel ? `【${input.categoryLabel}】` : ""
-  const tail = ["▼詳細はこちら\n" + input.url, hashtags].filter(Boolean).join("\n\n")
-
-  const build = (title: string, lead: string) =>
-    [`${prefix}${title}`, lead, tail].filter(Boolean).join("\n\n")
-
   const title = input.title.trim()
-  const lead = (input.lead ?? "").trim().replace(/\s+/g, " ")
+  const body = (input.body ?? "").trim().replace(/\s+/g, " ")
+  const heading = input.bodyHeading?.trim() ?? ""
 
-  const full = build(title, lead)
-  if (xWeightedLength(full) <= X_MAX_WEIGHTED_LENGTH) return full
+  const build = (t: string, b: string) =>
+    [`${prefix}${t}`, b ? [heading, b].filter(Boolean).join("\n") : "", hashtags]
+      .filter(Boolean)
+      .join("\n\n")
 
-  // lead を残り枠に合わせて切る。短くなりすぎるなら丸ごと落とす。
-  const withoutLead = build(title, "")
-  const leadBudget = X_MAX_WEIGHTED_LENGTH - xWeightedLength(withoutLead) - 2 // "\n\n"
-  const MIN_LEAD_WEIGHT = 40
-  if (lead && leadBudget >= MIN_LEAD_WEIGHT) {
-    return build(title, truncateToWeight(lead, leadBudget))
+  const replyLabel = input.replyLabel ?? "▼背景と日本企業への影響の詳細はこちら"
+  const reply = `${replyLabel}\n${input.url}\n\n※全文無料で読めます`
+
+  const full = build(title, body)
+  if (xWeightedLength(full) <= X_MAX_WEIGHTED_LENGTH) return { main: full, reply }
+
+  // 本文を残り枠に合わせて切る。短くなりすぎるなら丸ごと落とす。
+  const withHeadingOnly = build(title, "x")
+  const bodyBudget = X_MAX_WEIGHTED_LENGTH - (xWeightedLength(withHeadingOnly) - 1)
+  const MIN_BODY_WEIGHT = 40
+  if (body && bodyBudget >= MIN_BODY_WEIGHT) {
+    return { main: build(title, truncateToWeight(body, bodyBudget)), reply }
   }
-  if (xWeightedLength(withoutLead) <= X_MAX_WEIGHTED_LENGTH) return withoutLead
+  const withoutBody = build(title, "")
+  if (xWeightedLength(withoutBody) <= X_MAX_WEIGHTED_LENGTH) return { main: withoutBody, reply }
 
   // 見出しだけで溢れる極端なケース。
   const titleBudget =
-    X_MAX_WEIGHTED_LENGTH - xWeightedLength(tail) - 2 /* "\n\n" */ - plainWeight(prefix)
-  return build(truncateToWeight(title, titleBudget), "")
+    X_MAX_WEIGHTED_LENGTH - xWeightedLength(hashtags) - 2 /* "\n\n" */ - plainWeight(prefix)
+  return { main: build(truncateToWeight(title, titleBudget), ""), reply }
+}
+
+/**
+ * 親ポストで本文に使える重み付き文字数(見出し・カテゴリ・示唆見出し・ハッシュタグを除いた残り)。
+ * 示唆をLLMで縮めるときの上限に使う。
+ */
+export function xThreadBodyBudget(input: Omit<XThreadInput, "body" | "url">): number {
+  const probe = composeXThread({ ...input, body: "x", url: "https://example.com" }).main
+  return X_MAX_WEIGHTED_LENGTH - (xWeightedLength(probe) - 1)
 }
 
 /** 日本時間の日付(YYYY-MM-DD)。1日1投稿の判定キーに使う。 */
@@ -134,7 +156,7 @@ export function jstDateKey(date: Date): string {
 export type PostSlot = "morning" | "noon" | "evening"
 
 /**
- * 実行時刻(JST)から投稿枠を決める。スケジュールは 7:00 / 12:15 / 21:00 JST で、
+ * 実行時刻(JST)から投稿枠を決める。スケジュールは 7:00 / 12:15 JST(夜の枠は現在スケジュール無し、手動実行用に残す)で、
  * Hobbyは最大15分遅れて起動するので、枠の境目は各時刻から十分離してある。
  * 手動実行(テスト投稿)も、その時刻の枠として数える。
  */

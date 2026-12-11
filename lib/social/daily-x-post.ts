@@ -9,7 +9,7 @@ import {
 import { SITE_URL } from "@/lib/site-config"
 import { listPublishedArticlesCreatedSince } from "@/lib/supabase/article-repository"
 import { hasSupabaseConfig } from "@/lib/supabase/client"
-import { XApiError, postTweet, readXCredentialsFromEnv } from "./x-client"
+import { XApiError, postTweet, readXCredentialsFromEnv, uploadImageFromUrl } from "./x-client"
 import {
   hasPostForSlot,
   listPostedArticleIds,
@@ -19,7 +19,16 @@ import {
   recordUnknownOutcome,
   reservePost,
 } from "./repository"
-import { composeXPost, jstDateKey, postSlotFor, type PostSlot } from "./x-text"
+import { condenseInsightForX } from "./x-insight"
+import {
+  X_INSIGHT_HEADING,
+  composeXThread,
+  jstDateKey,
+  postSlotFor,
+  xThreadBodyBudget,
+  type PostSlot,
+  type XThread,
+} from "./x-text"
 
 /**
  * 候補にする記事の作成時刻の幅。scrape cron(毎朝6時台JST)の記事を拾う。
@@ -29,9 +38,33 @@ import { composeXPost, jstDateKey, postSlotFor, type PostSlot } from "./x-text"
 const CANDIDATE_WINDOW_HOURS = 30
 
 export type DailyXPostResult =
-  | { status: "posted"; slot: PostSlot; articleId: string; postId: string; text: string }
-  | { status: "dry_run"; slot: PostSlot; articleId: string; text: string }
+  | {
+      status: "posted"
+      slot: PostSlot
+      articleId: string
+      postId: string
+      text: string
+      replyText: string
+      /** リンク用リプライの投稿ID。失敗時は無く、`replyError` に理由が入る。 */
+      replyPostId?: string
+      replyError?: string
+      insightSource: InsightSource
+      /** 親ポストに記事画像を添付できたか。失敗しても画像なしで投稿する。 */
+      imageAttached: boolean
+      imageError?: string
+    }
+  | {
+      status: "dry_run"
+      slot: PostSlot
+      articleId: string
+      text: string
+      replyText: string
+      insightSource: InsightSource
+    }
   | { status: "skipped"; reason: string }
+
+/** 親ポスト本文の出どころ。insight=日本企業への示唆をClaudeで要約 / lead=示唆が無い・要約できず本記事のポイントで代用。 */
+export type InsightSource = "insight" | "lead"
 
 /** カテゴリの偏りを見る対象にする、直近の投稿件数。 */
 const BALANCE_LOOKBACK_POSTS = 15
@@ -64,7 +97,7 @@ export function pickTopArticle(
   return candidates[0] ?? null
 }
 
-/** 見出しの次に添える一文。本記事のポイントの1つ目、無ければ要約の最初の文。 */
+/** 示唆が無い旧記事用。本記事のポイントの1つ目、無ければ要約の最初の文。 */
 function leadFor(article: NewsArticle): string {
   const [first] = getArticleTakeaways(article.implications ?? [])
   if (first) return first
@@ -72,13 +105,38 @@ function leadFor(article: NewsArticle): string {
   return firstSentence ?? ""
 }
 
-export function buildXPostText(article: NewsArticle): string {
-  return composeXPost({
-    title: article.title,
-    categoryLabel: CATEGORY_LABELS[article.category],
-    lead: leadFor(article),
-    url: `${SITE_URL}${articlePath(article)}`,
-  })
+/**
+ * 親ポスト(見出し+日本企業への示唆+記事画像、リンクなし)とリンク用リプライを作る。
+ * 示唆(`japanBusinessImpact`)はそのままでは長いので、親ポストの残り枠に収まるよう縮める。
+ * 示唆が無い旧記事・要約に失敗したときは、見出し無しで本記事のポイントを載せる。
+ */
+export async function buildXThread(
+  article: NewsArticle,
+  condense: typeof condenseInsightForX = condenseInsightForX,
+): Promise<XThread & { insightSource: InsightSource }> {
+  const categoryLabel = CATEGORY_LABELS[article.category]
+  const url = `${SITE_URL}${articlePath(article)}`
+  const impact = article.japanBusinessImpact?.trim()
+
+  const budget = xThreadBodyBudget({ title: article.title, categoryLabel, bodyHeading: X_INSIGHT_HEADING })
+  const insight = impact ? await condense(impact, budget) : null
+
+  if (!insight) {
+    return {
+      ...composeXThread({
+        title: article.title,
+        categoryLabel,
+        body: leadFor(article),
+        url,
+        replyLabel: "▼記事の続きはこちら",
+      }),
+      insightSource: "lead",
+    }
+  }
+  return {
+    ...composeXThread({ title: article.title, categoryLabel, bodyHeading: X_INSIGHT_HEADING, body: insight, url }),
+    insightSource: "insight",
+  }
 }
 
 export async function runDailyXPost(options: {
@@ -119,16 +177,41 @@ export async function runDailyXPost(options: {
   const top = pickTopArticle(articles, alreadyPosted, now.getTime(), recentCategories)
   if (!top) return { status: "skipped", reason: "all_recent_articles_already_posted" }
 
-  const text = buildXPostText(top)
-  if (options.dryRun) return { status: "dry_run", slot, articleId: top.id, text }
+  const thread = await buildXThread(top)
+  const text = thread.main
+  if (options.dryRun) {
+    return {
+      status: "dry_run",
+      slot,
+      articleId: top.id,
+      text,
+      replyText: thread.reply,
+      insightSource: thread.insightSource,
+    }
+  }
 
   const reservation = await reservePost({ platform: "x", articleId: top.id, postedOn, slot, text })
   if (!reservation) return { status: "skipped", reason: "concurrent_run_won" }
 
+  // 親ポストにはリンクを付けないのでカードが出ない。記事画像を直接添付して見た目を保つ。
+  // 画像は付加要素なので、失敗しても画像なしで投稿する。
+  let mediaIds: string[] = []
+  let imageError: string | undefined
+  if (top.imageUrl) {
+    try {
+      mediaIds = [(await uploadImageFromUrl(top.imageUrl, credentials!)).id]
+    } catch (error) {
+      imageError = error instanceof Error ? error.message : String(error)
+      console.warn(`[social] image upload failed for article ${top.id}:`, imageError)
+    }
+  } else {
+    imageError = "article_has_no_image"
+  }
+
+  let postId: string
   try {
-    const { id } = await postTweet(text, credentials!)
-    await markPosted(reservation.id, id)
-    return { status: "posted", slot, articleId: top.id, postId: id, text }
+    postId = (await postTweet(text, credentials!, { mediaIds })).id
+    await markPosted(reservation.id, postId)
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     // Xが明確に拒否した(4xx)ときだけ failed にして、その枠の再実行を許す。
@@ -143,5 +226,27 @@ export async function runDailyXPost(options: {
       await recordUnknownOutcome(reservation.id, message)
     }
     throw error
+  }
+
+  // リンク用の自己リプライ。親ポストは既に出ているので、失敗しても枠のロックは外さない
+  // (再実行すると親ポストが二重になる)。リンクが付かなかったことはログと結果に残す。
+  const base = {
+    status: "posted" as const,
+    slot,
+    articleId: top.id,
+    postId,
+    text,
+    replyText: thread.reply,
+    insightSource: thread.insightSource,
+    imageAttached: mediaIds.length > 0,
+    ...(imageError ? { imageError } : {}),
+  }
+  try {
+    const { id: replyPostId } = await postTweet(thread.reply, credentials!, { replyToId: postId })
+    return { ...base, replyPostId }
+  } catch (error) {
+    const replyError = error instanceof Error ? error.message : String(error)
+    console.error(`[social] link reply failed for post ${postId}:`, replyError)
+    return { ...base, replyError }
   }
 }
