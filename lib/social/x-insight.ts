@@ -20,6 +20,7 @@ const SYSTEM_PROMPT = `あなたは日本企業向けインドビジネスニュ
 - 与えられた文章にある内容だけを使う。数字・社名・制度名を足したり変えたりしない。
 - 日本企業の読者が「自社に何の関係があるか」を一読で掴める書き方にする。商機とリスクの両方があれば両方残す。
 - 「現時点で直接の影響は確認できない」のような前置きや、背景の説明は省き、注視点・商機・リスクから書き始める。
+- 文章に具体的な注視点・商機・リスクが無く「影響は確認できない」としか言っていない場合は、「なし」とだけ出力する。
 - 煽り・断定しすぎ・絵文字・ハッシュタグ・URLは使わない。
 - 出力は本文のみ(前置き・引用符・見出しなし)。`
 
@@ -52,7 +53,8 @@ export async function condenseInsightForX(
   try {
     for (let attempt = 0; attempt < 2; attempt++) {
       const text = cleanInsight(await callOnce(client, model, messages))
-      if (!text || /https?:\/\/|#/.test(text)) break
+      // 「なし」= 示唆として書ける中身が無い。呼び出し側で本記事のポイントに戻す。
+      if (!text || text.startsWith("なし") || /https?:\/\/|#/.test(text)) break
       const weight = xWeightedLength(text)
       if (weight <= maxWeight) return text
       const overChars = Math.ceil((weight - maxWeight) / 2)

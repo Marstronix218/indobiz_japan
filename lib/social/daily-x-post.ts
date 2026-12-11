@@ -22,12 +22,11 @@ import {
 import { condenseInsightForX } from "./x-insight"
 import {
   X_INSIGHT_HEADING,
-  composeXThread,
+  composeXPost,
   jstDateKey,
   postSlotFor,
-  xThreadBodyBudget,
+  xPostBodyBudget,
   type PostSlot,
-  type XThread,
 } from "./x-text"
 
 /**
@@ -44,10 +43,6 @@ export type DailyXPostResult =
       articleId: string
       postId: string
       text: string
-      replyText: string
-      /** リンク用リプライの投稿ID。失敗時は無く、`replyError` に理由が入る。 */
-      replyPostId?: string
-      replyError?: string
       insightSource: InsightSource
       /** 親ポストに記事画像を添付できたか。失敗しても画像なしで投稿する。 */
       imageAttached: boolean
@@ -58,12 +53,11 @@ export type DailyXPostResult =
       slot: PostSlot
       articleId: string
       text: string
-      replyText: string
       insightSource: InsightSource
     }
   | { status: "skipped"; reason: string }
 
-/** 親ポスト本文の出どころ。insight=日本企業への示唆をClaudeで要約 / lead=示唆が無い・要約できず本記事のポイントで代用。 */
+/** 本文の出どころ。insight=日本企業への示唆をClaudeで要約 / lead=示唆が無い・要約できず本記事のポイントで代用。 */
 export type InsightSource = "insight" | "lead"
 
 /** カテゴリの偏りを見る対象にする、直近の投稿件数。 */
@@ -106,35 +100,26 @@ function leadFor(article: NewsArticle): string {
 }
 
 /**
- * 親ポスト(見出し+日本企業への示唆+記事画像、リンクなし)とリンク用リプライを作る。
- * 示唆(`japanBusinessImpact`)はそのままでは長いので、親ポストの残り枠に収まるよう縮める。
+ * 投稿文(見出し+日本企業への示唆+記事リンク)を作る。記事画像は投稿時に添付する。
+ * 示唆(`japanBusinessImpact`)はそのままでは長いので、残り枠に収まるよう縮める。
  * 示唆が無い旧記事・要約に失敗したときは、見出し無しで本記事のポイントを載せる。
  */
-export async function buildXThread(
+export async function buildXPost(
   article: NewsArticle,
   condense: typeof condenseInsightForX = condenseInsightForX,
-): Promise<XThread & { insightSource: InsightSource }> {
+): Promise<{ text: string; insightSource: InsightSource }> {
   const categoryLabel = CATEGORY_LABELS[article.category]
   const url = `${SITE_URL}${articlePath(article)}`
   const impact = article.japanBusinessImpact?.trim()
 
-  const budget = xThreadBodyBudget({ title: article.title, categoryLabel, bodyHeading: X_INSIGHT_HEADING })
+  const budget = xPostBodyBudget({ title: article.title, categoryLabel, bodyHeading: X_INSIGHT_HEADING })
   const insight = impact ? await condense(impact, budget) : null
 
   if (!insight) {
-    return {
-      ...composeXThread({
-        title: article.title,
-        categoryLabel,
-        body: leadFor(article),
-        url,
-        replyLabel: "▼記事の続きはこちら",
-      }),
-      insightSource: "lead",
-    }
+    return { text: composeXPost({ title: article.title, categoryLabel, body: leadFor(article), url }), insightSource: "lead" }
   }
   return {
-    ...composeXThread({ title: article.title, categoryLabel, bodyHeading: X_INSIGHT_HEADING, body: insight, url }),
+    text: composeXPost({ title: article.title, categoryLabel, bodyHeading: X_INSIGHT_HEADING, body: insight, url }),
     insightSource: "insight",
   }
 }
@@ -177,24 +162,14 @@ export async function runDailyXPost(options: {
   const top = pickTopArticle(articles, alreadyPosted, now.getTime(), recentCategories)
   if (!top) return { status: "skipped", reason: "all_recent_articles_already_posted" }
 
-  const thread = await buildXThread(top)
-  const text = thread.main
-  if (options.dryRun) {
-    return {
-      status: "dry_run",
-      slot,
-      articleId: top.id,
-      text,
-      replyText: thread.reply,
-      insightSource: thread.insightSource,
-    }
-  }
+  const { text, insightSource } = await buildXPost(top)
+  if (options.dryRun) return { status: "dry_run", slot, articleId: top.id, text, insightSource }
 
   const reservation = await reservePost({ platform: "x", articleId: top.id, postedOn, slot, text })
   if (!reservation) return { status: "skipped", reason: "concurrent_run_won" }
 
-  // 親ポストにはリンクを付けないのでカードが出ない。記事画像を直接添付して見た目を保つ。
-  // 画像は付加要素なので、失敗しても画像なしで投稿する。
+  // 記事画像を直接添付する(リンクカード任せだと、Xが画像の取得に失敗してカードが画像なしになることがある)。
+  // 画像は付加要素なので、失敗しても画像なしで投稿する。画像なしならリンクカードが出る。
   let mediaIds: string[] = []
   let imageError: string | undefined
   if (top.imageUrl) {
@@ -228,25 +203,14 @@ export async function runDailyXPost(options: {
     throw error
   }
 
-  // リンク用の自己リプライ。親ポストは既に出ているので、失敗しても枠のロックは外さない
-  // (再実行すると親ポストが二重になる)。リンクが付かなかったことはログと結果に残す。
-  const base = {
-    status: "posted" as const,
+  return {
+    status: "posted",
     slot,
     articleId: top.id,
     postId,
     text,
-    replyText: thread.reply,
-    insightSource: thread.insightSource,
+    insightSource,
     imageAttached: mediaIds.length > 0,
     ...(imageError ? { imageError } : {}),
-  }
-  try {
-    const { id: replyPostId } = await postTweet(thread.reply, credentials!, { replyToId: postId })
-    return { ...base, replyPostId }
-  } catch (error) {
-    const replyError = error instanceof Error ? error.message : String(error)
-    console.error(`[social] link reply failed for post ${postId}:`, replyError)
-    return { ...base, replyError }
   }
 }

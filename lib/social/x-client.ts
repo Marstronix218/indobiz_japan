@@ -61,15 +61,14 @@ async function postJson(
 
 /**
  * X API v2 でテキストを投稿し、投稿IDを返す。
- * `replyToId` でその投稿へのリプライに、`mediaIds` で画像付きになる。
+ * `mediaIds` を渡すと画像付きになる。
  */
 export async function postTweet(
   text: string,
   credentials: OAuth1Credentials,
-  options: { replyToId?: string; mediaIds?: readonly string[] } = {},
+  options: { mediaIds?: readonly string[] } = {},
 ): Promise<{ id: string }> {
   const payload: Record<string, unknown> = { text }
-  if (options.replyToId) payload.reply = { in_reply_to_tweet_id: options.replyToId }
   if (options.mediaIds && options.mediaIds.length > 0) {
     payload.media = { media_ids: [...options.mediaIds] }
   }

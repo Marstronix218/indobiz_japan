@@ -66,7 +66,7 @@ export function truncateToWeight(text: string, maxWeight: number): string {
   return out.trimEnd() + ellipsis
 }
 
-export interface XThreadInput {
+export interface XPostInput {
   title: string
   /** 表示用カテゴリ名(例: "経済")。 */
   categoryLabel?: string
@@ -74,76 +74,63 @@ export interface XThreadInput {
   body?: string
   /** 本文の前に付ける見出し(例: "▶日本企業への示唆")。本文が無ければ出さない。 */
   bodyHeading?: string
-  /** 記事の絶対URL。リプライ側にだけ載せる。 */
+  /** 記事の絶対URL。 */
   url: string
-  /** リプライでURLの前に置く一文。 */
-  replyLabel?: string
+  /** 既定は無し(文字数を示唆に回すため)。 */
   hashtags?: readonly string[]
 }
 
-export interface XThread {
-  /** 親ポスト。リンクを含めない(Xはリンク付きポストの表示を抑えるため)。 */
-  main: string
-  /** 親ポストへの自己リプライ。記事リンクを載せ、ここでカードが表示される。 */
-  reply: string
-}
-
-export const DEFAULT_X_HASHTAGS = ["#インド", "#インドビジネス"] as const
 export const X_INSIGHT_HEADING = "▶日本企業への示唆"
+const LINK_LABEL = "▼詳細はこちら(全文無料)"
 
 /**
- * 親ポスト + 自己リプライの2連投を組み立てる。
+ * 1件の投稿文を組み立てる。記事画像は別途添付する。
  *
- *   親:   【経済】見出し          リプライ: ▼背景と日本企業への影響の詳細はこちら
- *                                          https://...
- *         ▶日本企業への示唆
- *         示唆の本文                        ※全文無料で読めます
+ *   【経済】見出し
  *
- *         #インド #インドビジネス
+ *   ▶日本企業への示唆
+ *   示唆の本文
  *
- * 親ポストだけで「日本企業にとって何を意味するか」が読み切れるようにし、リンクはリプライに回す。
- * リプライでURLを末尾に置かないのは、末尾URLはカード表示時に本文から消えて分かりにくいため。
+ *   ▼詳細はこちら(全文無料)
+ *   https://...
+ *
+ * 画像を添付した投稿ではXはリンクカードを出さないので、末尾のURLも本文に残る。
+ * 文字数が足りないときは本文 → 見出しの順に短くする。URLは必ず残す。
  */
-export function composeXThread(input: XThreadInput): XThread {
-  const hashtags = (input.hashtags ?? DEFAULT_X_HASHTAGS).join(" ")
+export function composeXPost(input: XPostInput): string {
+  const hashtags = (input.hashtags ?? []).join(" ")
   const prefix = input.categoryLabel ? `【${input.categoryLabel}】` : ""
   const title = input.title.trim()
   const body = (input.body ?? "").trim().replace(/\s+/g, " ")
   const heading = input.bodyHeading?.trim() ?? ""
+  const link = `${LINK_LABEL}\n${input.url}`
 
   const build = (t: string, b: string) =>
-    [`${prefix}${t}`, b ? [heading, b].filter(Boolean).join("\n") : "", hashtags]
+    [`${prefix}${t}`, b ? [heading, b].filter(Boolean).join("\n") : "", link, hashtags]
       .filter(Boolean)
       .join("\n\n")
 
-  const replyLabel = input.replyLabel ?? "▼背景と日本企業への影響の詳細はこちら"
-  const reply = `${replyLabel}\n${input.url}\n\n※全文無料で読めます`
-
   const full = build(title, body)
-  if (xWeightedLength(full) <= X_MAX_WEIGHTED_LENGTH) return { main: full, reply }
+  if (xWeightedLength(full) <= X_MAX_WEIGHTED_LENGTH) return full
 
   // 本文を残り枠に合わせて切る。短くなりすぎるなら丸ごと落とす。
-  const withHeadingOnly = build(title, "x")
-  const bodyBudget = X_MAX_WEIGHTED_LENGTH - (xWeightedLength(withHeadingOnly) - 1)
+  const bodyBudget = X_MAX_WEIGHTED_LENGTH - (xWeightedLength(build(title, "x")) - 1)
   const MIN_BODY_WEIGHT = 40
-  if (body && bodyBudget >= MIN_BODY_WEIGHT) {
-    return { main: build(title, truncateToWeight(body, bodyBudget)), reply }
-  }
+  if (body && bodyBudget >= MIN_BODY_WEIGHT) return build(title, truncateToWeight(body, bodyBudget))
   const withoutBody = build(title, "")
-  if (xWeightedLength(withoutBody) <= X_MAX_WEIGHTED_LENGTH) return { main: withoutBody, reply }
+  if (xWeightedLength(withoutBody) <= X_MAX_WEIGHTED_LENGTH) return withoutBody
 
   // 見出しだけで溢れる極端なケース。
-  const titleBudget =
-    X_MAX_WEIGHTED_LENGTH - xWeightedLength(hashtags) - 2 /* "\n\n" */ - plainWeight(prefix)
-  return { main: build(truncateToWeight(title, titleBudget), ""), reply }
+  const titleBudget = X_MAX_WEIGHTED_LENGTH - xWeightedLength(build("", ""))
+  return build(truncateToWeight(title, titleBudget), "")
 }
 
 /**
- * 親ポストで本文に使える重み付き文字数(見出し・カテゴリ・示唆見出し・ハッシュタグを除いた残り)。
+ * 本文に使える重み付き文字数(見出し・カテゴリ・示唆見出し・リンクを除いた残り)。
  * 示唆をLLMで縮めるときの上限に使う。
  */
-export function xThreadBodyBudget(input: Omit<XThreadInput, "body" | "url">): number {
-  const probe = composeXThread({ ...input, body: "x", url: "https://example.com" }).main
+export function xPostBodyBudget(input: Omit<XPostInput, "body" | "url">): number {
+  const probe = composeXPost({ ...input, body: "x", url: "https://example.com" })
   return X_MAX_WEIGHTED_LENGTH - (xWeightedLength(probe) - 1)
 }
 
